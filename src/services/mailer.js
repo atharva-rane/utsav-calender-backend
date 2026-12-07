@@ -97,6 +97,10 @@ function createMailer(smtp) {
     port: smtp.port,
     secure: smtp.port === 465, // 465 = implicit TLS, 587 = STARTTLS
     auth: { user: smtp.user, pass: smtp.pass },
+    // Fail fast instead of hanging until the serverless function is killed.
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
   });
 
   return {

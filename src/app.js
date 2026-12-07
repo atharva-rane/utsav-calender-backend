@@ -50,6 +50,7 @@ function createApp() {
   app.use('/api/reminders', require('./routes/reminders'));
   app.use('/api/admin', require('./routes/admin'));
   app.use('/api/users', require('./routes/users'));
+  app.use('/api/cron', require('./routes/cron'));
 
   app.use(errorHandler);
   return app;

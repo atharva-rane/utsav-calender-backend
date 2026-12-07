@@ -29,7 +29,8 @@ async function sendDueReminders(mailer) {
      LIMIT ${MAX_PER_RUN}`,
     [timezone],
   );
-  if (!due.length) return;
+  const result = { due: due.length, sent: 0, failed: 0, waitingForRecipients: 0 };
+  if (!due.length) return result;
 
   // Each reminder goes only to the recipients of the user who set it.
   const recipientsByUser = new Map();
@@ -46,18 +47,32 @@ async function sendDueReminders(mailer) {
 
   for (const reminder of due) {
     const emails = await recipientsOf(reminder.user_id);
-    if (!emails.length) continue; // stays pending until the user adds someone (or it goes stale)
+    if (!emails.length) {
+      result.waitingForRecipients += 1;
+      continue; // stays pending until the user adds someone (or it goes stale)
+    }
+
+    // Claim the reminder first so two overlapping runs (cron pings, retries) never email twice.
+    const claimed = await query(
+      `UPDATE reminders SET status = 'sent', sent_at = now()
+       WHERE id = $1 AND status = 'pending' RETURNING id`,
+      [reminder.id],
+    );
+    if (!claimed.length) continue;
 
     try {
       await mailer.sendReminder(reminder, emails);
-      // Only count a send after the email really went out, so failures are retried next minute.
-      await query(`UPDATE reminders SET status = 'sent', sent_at = now() WHERE id = $1`, [
+      result.sent += 1;
+    } catch (err) {
+      result.failed += 1;
+      console.error(`[reminders] could not send "${reminder.title}":`, err.message);
+      // Hand it back so the next run retries.
+      await query(`UPDATE reminders SET status = 'pending', sent_at = NULL WHERE id = $1`, [
         reminder.id,
       ]);
-    } catch (err) {
-      console.error(`[reminders] could not send "${reminder.title}":`, err.message);
     }
   }
+  return result;
 }
 
 /** Check every minute. Anything missed while the server was down is sent one minute at a time. */
