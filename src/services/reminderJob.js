@@ -8,7 +8,12 @@ const { timezone } = config.reminders;
 const MAX_PER_RUN = 200;
 const STALE_AFTER = '2 days'; // a reminder this overdue is dropped instead of sent late
 
-async function sendDueReminders(mailer) {
+/**
+ * `lookaheadSeconds` > 0 also picks up reminders due in the next few seconds. A mailer that can
+ * schedule (Resend) queues them for their exact time; otherwise this waits until that moment and
+ * then sends, so the email goes out on time even though the job only runs once a minute.
+ */
+async function sendDueReminders(mailer, { lookaheadSeconds = 0 } = {}) {
   // Drop reminders that were due long ago (e.g. the server was off, or the owner had no recipients).
   await query(
     `UPDATE reminders SET status = 'skipped'
@@ -20,14 +25,15 @@ async function sendDueReminders(mailer) {
   // Reminder dates and times are wall-clock values in the configured timezone.
   const due = await query(
     `SELECT r.id, r.user_id,
+            ((r.remind_date + r.remind_time) AT TIME ZONE $1) AS send_at,
             e.title, e.date, to_char(e.time, 'HH24:MI') AS time, e.location
      FROM reminders r
      JOIN events e ON e.id = r.event_id
      WHERE r.status = 'pending'
-       AND (r.remind_date + r.remind_time) <= (now() AT TIME ZONE $1)
+       AND (r.remind_date + r.remind_time) <= (now() AT TIME ZONE $1) + make_interval(secs => $2)
      ORDER BY r.remind_date, r.remind_time, r.id
      LIMIT ${MAX_PER_RUN}`,
-    [timezone],
+    [timezone, lookaheadSeconds],
   );
   const result = { due: due.length, sent: 0, failed: 0, waitingForRecipients: 0 };
   if (!due.length) return result;
@@ -52,6 +58,11 @@ async function sendDueReminders(mailer) {
       continue; // stays pending until the user adds someone (or it goes stale)
     }
 
+    if (!mailer.supportsScheduling) {
+      const waitMs = new Date(reminder.send_at).getTime() - Date.now();
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
     // Claim the reminder first so two overlapping runs (cron pings, retries) never email twice.
     const claimed = await query(
       `UPDATE reminders SET status = 'sent', sent_at = now()
@@ -61,7 +72,7 @@ async function sendDueReminders(mailer) {
     if (!claimed.length) continue;
 
     try {
-      await mailer.sendReminder(reminder, emails);
+      await mailer.sendReminder(reminder, emails, reminder.send_at);
       result.sent += 1;
     } catch (err) {
       result.failed += 1;

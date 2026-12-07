@@ -86,10 +86,55 @@ function renderReminderHtml(event) {
 }
 
 /**
+ * Resend sender. Supports `sendAt`, so an email can be queued ahead of time and is delivered at
+ * that exact moment by Resend, independent of how often our own job runs.
+ * Resend allows 50 recipients per email in total, and `to` is required, so the sender's own
+ * address goes in `to` and recipients are BCC'd (49 per email).
+ */
+function createResendMailer(smtp) {
+  const fromAddress = (String(smtp.from || '').match(/<([^>]+)>/) || [, smtp.from])[1];
+  if (!smtp.from || !fromAddress) {
+    throw new Error('MAIL_FROM is required when using RESEND_API_KEY');
+  }
+
+  return {
+    supportsScheduling: true,
+    async sendReminder(event, emails, sendAt) {
+      const text = renderReminderText(event);
+      const html = renderReminderHtml(event);
+      const scheduled = sendAt && new Date(sendAt).getTime() - Date.now() > 15000;
+      for (const batch of chunk(emails, 49)) {
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: smtp.from,
+            to: [fromAddress],
+            bcc: batch,
+            subject: `Reminder: ${event.title}`,
+            text,
+            html,
+            ...(scheduled ? { scheduled_at: new Date(sendAt).toISOString() } : {}),
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) {
+          throw new Error(`Resend ${response.status}: ${(await response.text()).slice(0, 300)}`);
+        }
+      }
+    },
+  };
+}
+
+/**
  * Create the email sender, or return null when SMTP is not configured.
  * `sendReminder(event, emails)` BCCs recipients in batches so nobody sees each other's address.
  */
 function createMailer(smtp) {
+  if (config.resendApiKey) return createResendMailer(smtp);
   if (!smtp.host || !smtp.user || !smtp.pass) return null;
 
   const transport = nodemailer.createTransport({
@@ -101,9 +146,12 @@ function createMailer(smtp) {
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 20000,
+    pool: true,
   });
 
   return {
+    // Open the SMTP connection before the wait, so the send itself is instant.
+    warmUp: () => transport.verify().catch(() => {}),
     async sendReminder(event, emails) {
       const text = renderReminderText(event);
       const html = renderReminderHtml(event);

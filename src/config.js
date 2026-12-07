@@ -54,6 +54,8 @@ module.exports = {
     pass: env.SMTP_PASS,
     from: env.MAIL_FROM || env.SMTP_USER,
   },
+  // Optional: Resend (https://resend.com) can deliver at an exact scheduled time. Preferred over SMTP.
+  resendApiKey: env.RESEND_API_KEY,
   reminders: {
     // Reminder dates and times are interpreted in this timezone (IANA name).
     timezone: env.TIMEZONE || 'Asia/Kolkata',

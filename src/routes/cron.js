@@ -34,9 +34,13 @@ router.all(
     if (!provided || !safeEqual(provided, secret)) throw new HttpError(401, 'Unauthorized');
 
     const mailer = createMailer(config.smtp);
-    if (!mailer) throw new HttpError(503, 'SMTP is not configured (SMTP_HOST, SMTP_USER, SMTP_PASS)');
+    if (!mailer) throw new HttpError(503, 'Email is not configured (RESEND_API_KEY, or SMTP_HOST/SMTP_USER/SMTP_PASS)');
 
-    const result = await sendDueReminders(mailer);
+    if (mailer.warmUp) await mailer.warmUp();
+    const result = await sendDueReminders(mailer, {
+      // Resend queues ahead of time; with SMTP we wait inside this request until the exact second.
+      lookaheadSeconds: mailer.supportsScheduling ? 150 : 65,
+    });
     res.json({ status: 'OK', ...result });
   }),
 );
