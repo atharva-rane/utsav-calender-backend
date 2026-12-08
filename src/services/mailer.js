@@ -17,6 +17,13 @@ const chunk = (items, size) =>
 const SIGNATURE = '|| Ambadnya || Nathsamvidh ||';
 const NO_VENUE = 'To be announced';
 
+/** '18:30' -> '6:30 pm'. */
+function formatClock(time) {
+  const [hours, minutes] = time.split(':').map(Number);
+  const hour12 = hours % 12 || 12;
+  return `${hour12}:${String(minutes).padStart(2, '0')} ${hours < 12 ? 'am' : 'pm'}`;
+}
+
 /** '2026-11-08' + '18:30' -> 'Sunday, 8 November 2026, 6:30 pm' (no timezone shifting). */
 function formatEventDate(date, time) {
   const day = new Date(`${date}T00:00:00Z`).toLocaleDateString('en-GB', {
@@ -26,19 +33,23 @@ function formatEventDate(date, time) {
     month: 'long',
     year: 'numeric',
   });
-  if (!time) return day;
+  return time ? `${day}, ${formatClock(time)}` : day;
+}
 
-  const [hours, minutes] = time.split(':').map(Number);
-  const hour12 = hours % 12 || 12;
-  const clock = `${hour12}:${String(minutes).padStart(2, '0')} ${hours < 12 ? 'am' : 'pm'}`;
-  return `${day}, ${clock}`;
+/** One day, a day with an end time, or a range of days: what the "Date:" line says. */
+function formatEventWhen(event) {
+  const start = formatEventDate(event.date, event.time);
+  if (event.end_date) {
+    return `${start} to ${formatEventDate(event.end_date, event.end_time)}`;
+  }
+  return event.time && event.end_time ? `${start} to ${formatClock(event.end_time)}` : start;
 }
 
 /** The three values shown in the email, with sensible fallbacks. */
 function reminderDetails(event) {
   return {
     title: String(event.title ?? '').trim(),
-    date: formatEventDate(event.date, event.time),
+    date: formatEventWhen(event),
     venue: String(event.location ?? '').trim() || NO_VENUE,
   };
 }
@@ -86,15 +97,39 @@ function renderReminderHtml(event) {
 }
 
 /**
- * Resend sender. Supports `sendAt`, so an email can be queued ahead of time and is delivered at
- * that exact moment by Resend, independent of how often our own job runs.
- * Resend allows 50 recipients per email in total, and `to` is required, so the sender's own
- * address goes in `to` and recipients are BCC'd (49 per email).
+ * Resend sender. Supports `sendAt`: the email is queued ahead of time and Resend delivers it at
+ * that exact moment, independent of how often our own job runs.
+ *
+ * Every recipient gets their own email addressed to them (no BCC, no shared "To"), which looks
+ * like a normal personal message to Gmail/Outlook and is far less likely to be filtered. An
+ * Idempotency-Key per reminder + recipient means a retry can never send anyone a duplicate.
  */
 function createResendMailer(smtp) {
-  const fromAddress = (String(smtp.from || '').match(/<([^>]+)>/) || [, smtp.from])[1];
-  if (!smtp.from || !fromAddress) {
-    throw new Error('MAIL_FROM is required when using RESEND_API_KEY');
+  if (!smtp.from) throw new Error('MAIL_FROM is required when using RESEND_API_KEY');
+
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function post(payload, idempotencyKey) {
+    for (let attempt = 1; ; attempt += 1) {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.resendApiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (response.ok) return;
+
+      const retryable = response.status === 429 || response.status >= 500;
+      if (!retryable || attempt >= 4) {
+        throw new Error(`Resend ${response.status}: ${(await response.text()).slice(0, 300)}`);
+      }
+      const retryAfter = Number(response.headers.get('retry-after')) || attempt;
+      await wait(Math.min(retryAfter, 5) * 1000);
+    }
   }
 
   return {
@@ -103,27 +138,35 @@ function createResendMailer(smtp) {
       const text = renderReminderText(event);
       const html = renderReminderHtml(event);
       const scheduled = sendAt && new Date(sendAt).getTime() - Date.now() > 15000;
-      for (const batch of chunk(emails, 49)) {
-        const response = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${config.resendApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: smtp.from,
-            to: [fromAddress],
-            bcc: batch,
-            subject: `Reminder: ${event.title}`,
-            text,
-            html,
-            ...(scheduled ? { scheduled_at: new Date(sendAt).toISOString() } : {}),
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!response.ok) {
-          throw new Error(`Resend ${response.status}: ${(await response.text()).slice(0, 300)}`);
+      const when = new Date(sendAt).getTime();
+
+      const queue = [...emails];
+      const failures = [];
+      const worker = async () => {
+        while (queue.length) {
+          const email = queue.shift();
+          try {
+            await post(
+              {
+                from: smtp.from,
+                to: [email],
+                subject: `Reminder: ${event.title}`,
+                text,
+                html,
+                headers: { 'X-Entity-Ref-ID': `reminder-${event.id}-${when}` },
+                ...(scheduled ? { scheduled_at: new Date(sendAt).toISOString() } : {}),
+              },
+              `reminder-${event.id}-${when}-${email}`,
+            );
+          } catch (err) {
+            failures.push(`${email}: ${err.message}`);
+          }
         }
+      };
+      await Promise.all(Array.from({ length: Math.min(5, queue.length) }, worker));
+
+      if (failures.length) {
+        throw new Error(`${failures.length}/${emails.length} failed - ${failures[0]}`);
       }
     },
   };
@@ -172,6 +215,7 @@ module.exports = {
   createMailer,
   escapeHtml,
   formatEventDate,
+  formatEventWhen,
   renderReminderText,
   renderReminderHtml,
 };

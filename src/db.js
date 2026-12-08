@@ -63,6 +63,17 @@ async function initSchema(ensureAdmin) {
     );
     CREATE INDEX IF NOT EXISTS events_date_idx ON events(date);
 
+    -- Colour-coded event categories, managed by the admin. One colour per category and each
+    -- colour is used by one category only, so every category is recognisable at a glance.
+    CREATE TABLE IF NOT EXISTS categories (
+      id         SERIAL PRIMARY KEY,
+      name       TEXT NOT NULL,
+      color      TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS categories_name_idx ON categories (lower(name));
+    CREATE UNIQUE INDEX IF NOT EXISTS categories_color_idx ON categories (lower(color));
+
     -- One row per uploaded Excel file; its events are deleted together with it.
     CREATE TABLE IF NOT EXISTS uploads (
       id          SERIAL PRIMARY KEY,
@@ -118,6 +129,13 @@ async function initSchema(ensureAdmin) {
     CREATE INDEX IF NOT EXISTS events_owner_idx ON events(owner_id);
     ALTER TABLE events ADD COLUMN IF NOT EXISTS upload_id INT REFERENCES uploads(id) ON DELETE CASCADE;
     CREATE INDEX IF NOT EXISTS events_upload_idx ON events(upload_id);
+
+    -- Events can last several days (end_date) and finish at a time (end_time); category_id picks
+    -- the colour the event is drawn in.
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS end_date DATE;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS end_time TIME;
+    ALTER TABLE events ADD COLUMN IF NOT EXISTS category_id INT REFERENCES categories(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS events_category_idx ON events(category_id);
   `);
 
   // Older databases already have these tables without the new columns.

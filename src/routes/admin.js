@@ -35,8 +35,21 @@ router.post(
     if (!rows.length) {
       throw new HttpError(
         400,
-        'No valid rows found. Use columns: title, date (YYYY-MM-DD), time, description, location',
+        'No valid rows found. Use columns: title, date (YYYY-MM-DD), time, description, location (optional: end date, end time, category)',
       );
+    }
+
+    // Match category names from the file (case-insensitive) to the admin's categories.
+    const normalise = (name) => String(name).trim().replace(/\s+/g, ' ').toLowerCase();
+    const categories = await query('SELECT id, name FROM categories');
+    const categoryIds = new Map(categories.map((c) => [normalise(c.name), c.id]));
+    const unknownCategories = new Set();
+    for (const row of rows) {
+      row.category_id = null;
+      if (!row.category) continue;
+      const id = categoryIds.get(normalise(row.category));
+      if (id) row.category_id = id;
+      else unknownCategories.add(row.category);
     }
 
     const dates = [...new Set(rows.map((row) => row.date))];
@@ -63,7 +76,15 @@ router.post(
     }
 
     // Nothing new: do not keep an empty upload around.
-    if (!fresh.length) return res.json({ imported: 0, skipped, duplicates, upload: null });
+    if (!fresh.length) {
+      return res.json({
+        imported: 0,
+        skipped,
+        duplicates,
+        upload: null,
+        unknown_categories: [...unknownCategories],
+      });
+    }
 
     const created = await transaction(async (run) => {
       const [batch] = await run(
@@ -72,17 +93,26 @@ router.post(
         [fileName(req.file), req.user.id, fresh.length],
       );
       await run(
-        `INSERT INTO events (title, date, time, description, location, source, owner_id, shared, upload_id)
-         SELECT title, date::date, NULLIF(time, '')::time, description, location,
+        `INSERT INTO events (title, date, end_date, time, end_time, category_id, description,
+                             location, source, owner_id, shared, upload_id)
+         SELECT title, date::date, NULLIF(end_date, '')::date, NULLIF(time, '')::time,
+                NULLIF(end_time, '')::time, category_id, description, location,
                 'admin', $2, true, $3
          FROM jsonb_to_recordset($1::jsonb)
-           AS x(title text, date text, time text, description text, location text)`,
+           AS x(title text, date text, end_date text, time text, end_time text,
+                category_id int, description text, location text)`,
         [JSON.stringify(fresh), req.user.id, batch.id],
       );
       return batch;
     });
 
-    res.json({ imported: fresh.length, skipped, duplicates, upload: created });
+    res.json({
+      imported: fresh.length,
+      skipped,
+      duplicates,
+      upload: created,
+      unknown_categories: [...unknownCategories],
+    });
   }),
 );
 
@@ -97,7 +127,8 @@ router.get(
     );
     const events = uploads.length
       ? await query(
-          `SELECT id, upload_id, title, date, to_char(time, 'HH24:MI') AS time, location, description
+          `SELECT id, upload_id, title, date, end_date, to_char(time, 'HH24:MI') AS time,
+                  to_char(end_time, 'HH24:MI') AS end_time, category_id, location, description
            FROM events WHERE upload_id = ANY($1::int[])
            ORDER BY date, time NULLS FIRST, id`,
           [uploads.map((u) => u.id)],

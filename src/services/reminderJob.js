@@ -26,7 +26,8 @@ async function sendDueReminders(mailer, { lookaheadSeconds = 0 } = {}) {
   const due = await query(
     `SELECT r.id, r.user_id,
             ((r.remind_date + r.remind_time) AT TIME ZONE $1) AS send_at,
-            e.title, e.date, to_char(e.time, 'HH24:MI') AS time, e.location
+            e.title, e.date, e.end_date, to_char(e.time, 'HH24:MI') AS time,
+            to_char(e.end_time, 'HH24:MI') AS end_time, e.location
      FROM reminders r
      JOIN events e ON e.id = r.event_id
      WHERE r.status = 'pending'

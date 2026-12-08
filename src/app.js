@@ -46,11 +46,17 @@ function createApp() {
 
   app.use('/api/auth', require('./routes/auth'));
   app.use('/api/events', require('./routes/events'));
+  app.use('/api/categories', require('./routes/categories'));
   app.use('/api/recipients', require('./routes/recipients'));
   app.use('/api/reminders', require('./routes/reminders'));
   app.use('/api/admin', require('./routes/admin'));
   app.use('/api/users', require('./routes/users'));
   app.use('/api/cron', require('./routes/cron'));
+
+  // An unknown API route answers in JSON (instead of Express's HTML page), so the app can show why.
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: `Not found: ${req.method} ${req.originalUrl.split('?')[0]}` });
+  });
 
   app.use(errorHandler);
   return app;

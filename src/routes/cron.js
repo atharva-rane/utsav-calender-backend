@@ -40,7 +40,7 @@ router.all(
     const result = await sendDueReminders(mailer, {
       // Resend queues ahead of time for an exact send. With SMTP, send as soon as a reminder is due
       // (no waiting), so the request finishes in seconds and fits cron-job.org's 30 s timeout.
-      lookaheadSeconds: mailer.supportsScheduling ? 150 : 0,
+      lookaheadSeconds: mailer.supportsScheduling ? 90 : 0,
     });
     res.json({ status: 'OK', ...result });
   }),
